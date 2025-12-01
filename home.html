@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>School Event Scheduler</title>
+    <!-- Load Tailwind CSS via CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for aesthetic enhancements */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f4f7f9;
+        }
+        .container-shadow {
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+        /* Style for the fixed modal overlay */
+        .modal-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0, 0, 0, 0.5);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 50;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8">
+    <div id="app-container" class="max-w-6xl mx-auto">
+        <header class="mb-8">
+            <h1 class="text-4xl font-extrabold text-indigo-700 tracking-tight">
+                School Event Scheduler
+            </h1>
+            <p class="text-gray-600 mt-1">
+                Data stored locally in browser's storage. Use the Role Selector to test different permissions.
+            </p>
+        </header>
+
+        <div id="role-selector-container"></div>
+        <div id="error-message-container"></div>
+        <div id="management-section"></div>
+        
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 space-y-4 md:space-y-0" id="event-list-header">
+            <!-- Header content rendered by JS -->
+        </div>
+
+        <div id="event-list" class="space-y-6 event-list-container">
+            <!-- Event cards rendered by JS -->
+        </div>
+    </div>
+    
+    <!-- Feedback Modal Container -->
+    <div id="feedback-modal-container"></div>
+
+    <script>
+        // --- CONSTANTS AND CONFIGURATION ---
+        const STORAGE_KEY = 'schoolEventSchedulerData_html';
+        const ROLE_KEY = 'currentUserSchedulerRole_html';
+
+        const VENUES = [
+            { id: 'auditorium-a', name: 'Auditorium A', slots: ['08:00-10:00', '10:00-12:00', '14:00-16:00', '16:00-18:00'] },
+            { id: 'gymnasium', name: 'Gymnasium', slots: ['09:00-12:00', '14:00-17:00'] },
+            { id: 'library-cr', name: 'Library Conference Room', slots: ['08:00-11:00', '12:00-15:00', '15:00-18:00'] },
+        ];
+
+        const ROLES = {
+            STUDENT: 'Student',
+            TEACHER: 'Teacher',
+            ADMIN: 'Admin'
+        };
+
+        const ROLE_COLORS = {
+            [ROLES.STUDENT]: 'bg-green-100 text-green-700 border-green-300',
+            [ROLES.TEACHER]: 'bg-blue-100 text-blue-700 border-blue-300',
+            [ROLES.ADMIN]: 'bg-red-100 text-red-700 border-red-300',
+        };
+
+        const initialFormState = {
+            id: null,
+            title: '',
+            date: '',
+            time: '',
+            location: '',
+            organizer: '',
+            description: '',
+            venueId: '',
+            slot: '',
+            status: 'Pending',
+            feedback: '', // Field for Admin feedback
+        };
+
+        // --- STATE MANAGEMENT (SIMILAR TO REACT STATE) ---
+        let appState = {
+            role: ROLES.STUDENT,
+            events: [],
+            formData: { ...initialFormState },
+            currentFilter: 'Approved',
+            loading: false,
+            error: null,
+            // Modal state
+            showFeedbackModal: false,
+            targetEventId: null,
+            targetStatus: null,
+            feedbackInput: '',
+        };
+
+        // --- LOCAL STORAGE FUNCTIONS ---
+
+        const loadState = () => {
+            try {
+                const role = localStorage.getItem(ROLE_KEY) || ROLES.STUDENT;
+                const json = localStorage.getItem(STORAGE_KEY);
+                const events = json ? JSON.parse(json) : [];
+
+                appState.role = role;
+                // Ensure events have the new 'feedback' field for stability
+                appState.events = events.map(e => ({...e, feedback: e.feedback || ''})); 
+                
+                // Admin defaults to 'All' filter, others default to 'Approved'
+                appState.currentFilter = role === ROLES.ADMIN ? 'All' : 'Approved'; 
+            } catch (e) {
+                console.error("Error loading state from localStorage:", e);
+            }
+        };
+
+        const saveEvents = (events) => {
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(events));
+                appState.events = events;
+            } catch (e) {
+                console.error("Error saving events to localStorage:", e);
+            }
+        };
+
+        const saveRole = (role) => {
+             try {
+                localStorage.setItem(ROLE_KEY, role);
+                appState.role = role;
+                appState.currentFilter = role === ROLES.ADMIN ? 'All' : 'Approved';
+            } catch (e) {
+                console.error("Error saving role to localStorage:", e);
+            }
+        }
+
+        // --- CORE LOGIC FUNCTIONS ---
+        
+        // Helper to check if an event is in the past
+        const isEventDone = (event) => {
+            if (!event.date || !event.time) return false;
+            
+            // Assuming time is start time, so event is done when start time has passed
+            // For a robust system, we'd calculate end time from the slot, but for this simple check, we use the start time.
+            const eventDateTime = new Date(`${event.date}T${event.time}`);
+            const now = new Date();
+            
+            // Check if event start time is in the past
+            return eventDateTime < now;
+        }
+
+        const resetForm = () => {
+            appState.formData = { ...initialFormState };
+            renderForm();
+        };
+
+        const getAvailableSlots = (venueId, date, currentEventId) => {
+            if (!venueId || !date) return [];
+
+            const venueConfig = VENUES.find(v => v.id === venueId);
+            if (!venueConfig) return [];
+
+            // Find all APPROVED events for this date and venue
+            const bookedSlots = appState.events
+                .filter(e => 
+                    e.status === 'Approved' && 
+                    e.date === date && 
+                    e.venueId === venueId &&
+                    e.id !== currentEventId // Ignore current event being edited
+                )
+                .map(e => e.slot);
+
+            return venueConfig.slots.filter(slot => !bookedSlots.includes(slot));
+        };
+        
+        const handleSubmit = (e) => {
+            e.preventDefault();
+            
+            const { role, formData, events } = appState;
+            const canManageEvents = role === ROLES.ADMIN || role === ROLES.TEACHER;
+
+            if (!canManageEvents) {
+                appState.error = "Permission denied. Only Admin and Teacher roles can submit events.";
+                updateUI();
+                return;
+            }
+
+            const isEditing = !!formData.id;
+            const submitterRole = role;
+            
+            // ADMIN auto-approves, others set to pending
+            let newStatus = submitterRole === ROLES.ADMIN ? 'Approved' : 'Pending';
+            
+            try {
+                const venue = VENUES.find(v => v.id === formData.venueId)?.name || 'N/A';
+                
+                // Check for slot conflict (only if Approved status is the outcome)
+                const willBeApproved = newStatus === 'Approved' || (isEditing && events.find(ev => ev.id === formData.id)?.status === 'Approved');
+
+                if (formData.slot && willBeApproved) {
+                    const conflict = events.find(ev => 
+                        ev.venueId === formData.venueId && 
+                        ev.slot === formData.slot && 
+                        ev.date === formData.date && 
+                        ev.status === 'Approved' && 
+                        ev.id !== formData.id // Exclude self if editing
+                    );
+                    if (conflict) {
+                        appState.error = `This venue slot (${venue} at ${formData.slot}) is already booked for an approved event on ${formData.date}.`;
+                        updateUI();
+                        return;
+                    }
+                }
+                
+                appState.loading = true;
+                appState.error = null;
+
+                let newEvents = [...events];
+
+                // When editing, if it was rejected, set to the new status (Admin = Approved, Teacher = Pending). Otherwise, keep its current status (Approved/Pending).
+                const finalStatus = isEditing 
+                    ? (events.find(ev => ev.id === formData.id)?.status === 'Rejected' ? newStatus : formData.status) 
+                    : newStatus;
+
+                const eventData = {
+                    ...formData,
+                    venue,
+                    status: finalStatus,
+                    submittedBy: role,
+                    feedback: formData.feedback || '', // Ensure feedback field is present
+                };
+
+                if (isEditing) {
+                    const eventIndex = newEvents.findIndex(ev => ev.id === formData.id);
+                    if (eventIndex !== -1) {
+                        newEvents[eventIndex] = eventData;
+                    }
+                } else {
+                    eventData.id = Date.now().toString() + Math.random().toString(36).substring(2); // Simple unique ID
+                    newEvents.push(eventData);
+                }
+
+                saveEvents(newEvents);
+                resetForm();
+
+            } catch (err) {
+                console.error("Error saving event:", err);
+                appState.error = "Failed to save event. Check the console for details.";
+            } finally {
+                appState.loading = false;
+                updateUI();
+            }
+        };
+        
+        const handleStatusUpdate = (id, newStatus) => {
+            if (appState.role !== ROLES.ADMIN) return;
+
+            const eventToUpdate = appState.events.find(e => e.id === id);
+            if (!eventToUpdate) return;
+            
+            // Slot conflict check immediately for APPROVAL
+            if (newStatus === 'Approved') {
+                 const conflict = appState.events.find(ev => 
+                    ev.venueId === eventToUpdate.venueId && 
+                    ev.slot === eventToUpdate.slot && 
+                    ev.date === eventToUpdate.date && 
+                    ev.status === 'Approved' && 
+                    ev.id !== id
+                );
+                if (conflict) {
+                    appState.error = `Approval failed: The slot (${eventToUpdate.venue} at ${eventToUpdate.slot}) is already booked for an approved event on ${eventToUpdate.date}.`;
+                    updateUI();
+                    return;
+                }
+            }
+            
+            // Set modal state and open the modal
+            appState.targetEventId = id;
+            appState.targetStatus = newStatus;
+            appState.feedbackInput = eventToUpdate.feedback || ''; // Pre-fill with existing feedback
+            appState.error = null; // Clear previous errors
+            appState.showFeedbackModal = true;
+            updateUI();
+        };
+        
+        const closeFeedbackModal = () => {
+            appState.showFeedbackModal = false;
+            appState.targetEventId = null;
+            appState.targetStatus = null;
+            appState.feedbackInput = '';
+            updateUI();
+        };
+        
+        const submitFeedbackAndStatus = () => {
+            const { targetEventId, targetStatus, feedbackInput, events } = appState;
+            
+            try {
+                const newEvents = events.map(e => e.id === targetEventId ? { ...e, status: targetStatus, feedback: feedbackInput.trim() } : e);
+                saveEvents(newEvents);
+                appState.error = null;
+            } catch (e) {
+                console.error("Error updating status:", e);
+                appState.error = "Failed to update event status and save feedback.";
+            } finally {
+                closeFeedbackModal();
+            }
+        };
+
+        const handleEdit = (id) => {
+            const event = appState.events.find(e => e.id === id);
+            // Allow Admin and Teacher to edit, but only Admins can manage Approved/Pending/Rejected status
+            if (!event || (!appState.role === ROLES.ADMIN && !appState.role === ROLES.TEACHER)) return; 
+
+            appState.formData = { ...event };
+            renderForm();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
+
+        const handleDelete = (id) => {
+            // Allow Admin and Teacher to delete
+            if (!appState.role === ROLES.ADMIN && !appState.role === ROLES.TEACHER) return;
+            
+            // Use a simple prompt replacement for confirm
+            if (!confirm("Are you sure you want to delete this event?")) return;
+
+            try {
+                const newEvents = appState.events.filter(e => e.id !== id);
+                saveEvents(newEvents);
+                resetForm();
+            } catch (e) {
+                console.error("Error deleting event:", e);
+                appState.error = "Failed to delete event.";
+            } finally {
+                updateUI();
+            }
+        };
+        
+        // Custom simple replacement for window.confirm
+        const confirm = (message) => {
+            return window.confirm(message); // Using window.confirm for simplicity, assuming environment allows.
+        }
+
+
+        // --- RENDERING FUNCTIONS ---
+        
+        const updateUI = () => {
+            renderError();
+            renderRoleSelector();
+            renderForm();
+            renderEventListHeader();
+            renderEventList();
+            renderFeedbackModal(); // Render modal on every update
+        };
+        
+        const renderFeedbackModal = () => {
+            const container = document.getElementById('feedback-modal-container');
+            container.innerHTML = '';
+            
+            if (!appState.showFeedbackModal || appState.targetEventId === null) return;
+            
+            const event = appState.events.find(e => e.id === appState.targetEventId);
+            if (!event) return;
+            
+            const isApproval = appState.targetStatus === 'Approved';
+            const modalTitle = isApproval ? 'Approve Event' : 'Reject Event';
+            const buttonColor = isApproval ? 'bg-green-600 hover:bg-green-700' : 'bg-red-600 hover:bg-red-700';
+            const fieldLabel = isApproval ? 'Optional Feedback/Notes for Teacher' : 'Rejection Reason (Required)';
+
+            container.innerHTML = `
+                <div class="modal-overlay" onclick="closeFeedbackModal()">
+                    <div class="bg-white p-8 rounded-xl shadow-2xl max-w-lg w-full m-4" onclick="event.stopPropagation()">
+                        <h3 class="text-2xl font-bold mb-4 ${isApproval ? 'text-green-700' : 'text-red-700'}">${modalTitle}</h3>
+                        <p class="text-gray-600 mb-4">
+                            You are about to set the status of event <strong>"${event.title}"</strong> to 
+                            <span class="font-bold">${appState.targetStatus}</span>.
+                        </p>
+                        
+                        <label for="admin-feedback" class="block text-sm font-medium text-gray-700 mb-2">${fieldLabel}</label>
+                        <textarea 
+                            id="admin-feedback" 
+                            rows="4" 
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150" 
+                            placeholder="${isApproval ? 'e.g., Confirmed, slot secured.' : 'e.g., Conflicting booking, please try a different time slot.'}"
+                        >${appState.feedbackInput}</textarea>
+                        
+                        <div class="flex justify-end space-x-3 mt-6">
+                            <button type="button" onclick="closeFeedbackModal()" 
+                                class="px-5 py-2 text-sm font-medium text-gray-700 bg-gray-200 rounded-lg hover:bg-gray-300 transition duration-150 shadow-sm">
+                                Cancel
+                            </button>
+                            <button type="button" onclick="submitFeedbackAndStatus()" 
+                                class="px-5 py-2 text-sm font-medium text-white rounded-lg shadow-md transition duration-150 ${buttonColor}">
+                                ${modalTitle}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            
+            // Attach input listener to update state
+            const textarea = document.getElementById('admin-feedback');
+            textarea.oninput = (e) => {
+                appState.feedbackInput = e.target.value;
+            };
+            
+            textarea.focus();
+        }
+
+        const renderError = () => {
+            const container = document.getElementById('error-message-container');
+            container.innerHTML = '';
+            if (appState.error) {
+                container.innerHTML = `
+                    <div role="alert" class="bg-red-100 border-l-4 border-red-500 text-red-700 p-4 mb-6 rounded-lg shadow-md">
+                        <p class="font-bold">Booking Conflict/Error:</p>
+                        <p>${appState.error}</p>
+                    </div>
+                `;
+            }
+        };
+        
+        const renderRoleSelector = () => {
+            const container = document.getElementById('role-selector-container');
+            const roleColorClass = ROLE_COLORS[appState.role];
+
+            container.innerHTML = `
+                <div class="bg-gray-50 p-4 rounded-xl shadow-inner mb-8 flex flex-col md:flex-row justify-between items-start md:items-center space-y-4 md:space-y-0 border border-gray-200">
+                    <div class="flex items-center space-x-3">
+                        <p class="text-lg font-semibold text-gray-700">Current User:</p>
+                        <span class="px-4 py-2 rounded-full font-bold text-sm shadow-md ${roleColorClass}">
+                            ${appState.role}
+                        </span>
+                    </div>
+                    
+                    <div class="flex items-center space-x-3">
+                        <label for="role-select" class="text-sm font-medium text-gray-700">Change Role:</label>
+                        <select 
+                            id="role-select" 
+                            class="p-2 border border-gray-300 rounded-lg bg-white focus:ring-blue-500 focus:border-blue-500 transition duration-150 shadow-sm"
+                        >
+                            ${Object.values(ROLES).map(r => 
+                                `<option value="${r}" ${appState.role === r ? 'selected' : ''}>${r}</option>`
+                            ).join('')}
+                        </select>
+                    </div>
+                </div>
+            `;
+            
+            document.getElementById('role-select').onchange = (e) => {
+                saveRole(e.target.value);
+                resetForm();
+                updateUI();
+            };
+        };
+        
+        const renderForm = () => {
+            const container = document.getElementById('management-section');
+            const canManageEvents = appState.role === ROLES.ADMIN || appState.role === ROLES.TEACHER;
+            if (!canManageEvents) {
+                container.innerHTML = '';
+                return;
+            }
+
+            const isEditing = !!appState.formData.id;
+            const { formData } = appState;
+            const availableSlots = getAvailableSlots(formData.venueId, formData.date, formData.id);
+
+            // Slot options markup
+            let slotOptions = `<option value="" disabled selected>Select Venue and Date first</option>`;
+            if (formData.venueId && formData.date) {
+                if (availableSlots.length > 0) {
+                    slotOptions = availableSlots.map(slot => 
+                        `<option value="${slot}" ${formData.slot === slot ? 'selected' : ''}>${slot} (Available)</option>`
+                    ).join('');
+                } else {
+                    slotOptions = `<option value="" disabled>No available slots or select a different date/venue</option>`;
+                }
+                // If editing, show current slot even if it's no longer free (as long as the status isn't approved AND it conflicts)
+                const isCurrentSlotConflicting = appState.events.find(ev => ev.id === formData.id)?.status === 'Approved' && 
+                                                !availableSlots.includes(formData.slot);
+                if (isEditing && formData.slot && !availableSlots.includes(formData.slot) && !isCurrentSlotConflicting) {
+                    slotOptions += `<option value="${formData.slot}" selected class="bg-yellow-50">${formData.slot} (Currently Selected)</option>`;
+                }
+            }
+
+
+            container.innerHTML = `
+                <div class="bg-white p-6 md:p-8 rounded-xl shadow-2xl mb-10 transition-all duration-300 border-t-4 border-blue-500 container-shadow">
+                    <h2 class="text-2xl font-bold text-gray-800 mb-6">
+                        ${isEditing ? `Editing Event: ${formData.title}` : 'Submit New Event Request'}
+                    </h2>
+                    
+                    ${formData.status === 'Rejected' && isEditing ? `
+                        <div role="alert" class="bg-red-50 border-l-4 border-red-500 text-red-700 p-4 mb-4 rounded-lg">
+                            <p class="font-bold">Rejected Event</p>
+                            <p>This event was previously rejected. Editing and saving will resubmit it for approval.</p>
+                        </div>
+                    ` : ''}
+                    
+                    ${appState.role === ROLES.ADMIN ? `
+                        <div role="status" class="bg-indigo-50 border-l-4 border-indigo-500 text-indigo-700 p-3 mb-4 rounded-lg">
+                            <p class="text-sm font-bold">Admin Notice:</p>
+                            <p class="text-xs">Events submitted by Admin are automatically approved, provided the venue slot is available.</p>
+                        </div>
+                    ` : ''}
+
+                    <form id="event-form" class="grid grid-cols-1 md:grid-cols-2 gap-6">
+
+                        <input type="hidden" name="id" value="${formData.id || ''}" />
+
+                        <!-- Event Title -->
+                        <div class="col-span-1 md:col-span-2">
+                            <label for="title" class="block text-sm font-medium text-gray-700 mb-1">Event Title</label>
+                            <input type="text" id="title" name="title" required value="${formData.title}" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150" 
+                                placeholder="e.g., Annual Sports Day"
+                            />
+                        </div>
+
+                        <!-- Date -->
+                        <div>
+                            <label for="date" class="block text-sm font-medium text-gray-700 mb-1">Date</label>
+                            <input type="date" id="date" name="date" required value="${formData.date}" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150"
+                            />
+                        </div>
+                        
+                        <!-- Time (for display/sorting only) -->
+                        <div>
+                            <label for="time" class="block text-sm font-medium text-gray-700 mb-1">Start Time (for display)</label>
+                            <input type="time" id="time" name="time" required value="${formData.time}" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150"
+                            />
+                        </div>
+                        
+                        <!-- Venue -->
+                        <div>
+                            <label for="venueId" class="block text-sm font-medium text-gray-700 mb-1">Designated Venue</label>
+                            <select id="venueId" name="venueId" required 
+                                class="w-full p-3 border border-gray-300 rounded-lg bg-white focus:ring-blue-500 focus:border-blue-500 transition duration-150"
+                            >
+                                <option value="" disabled ${!formData.venueId ? 'selected' : ''}>Select a Venue</option>
+                                ${VENUES.map(v => 
+                                    `<option value="${v.id}" ${formData.venueId === v.id ? 'selected' : ''}>${v.name}</option>`
+                                ).join('')}
+                            </select>
+                        </div>
+
+                        <!-- Slot (Booking) -->
+                        <div>
+                            <label for="slot" class="block text-sm font-medium text-gray-700 mb-1">Required Time Slot</label>
+                            <select id="slot" name="slot" required 
+                                ${!formData.venueId || !formData.date ? 'disabled' : ''}
+                                class="w-full p-3 border border-gray-300 rounded-lg bg-white disabled:bg-gray-100 disabled:text-gray-500 focus:ring-blue-500 focus:border-blue-500 transition duration-150"
+                            >
+                                ${slotOptions}
+                            </select>
+                            <p class="text-xs text-gray-500 mt-1">
+                                *Slots shown are FREE from other approved events on ${formData.date || 'the selected date'}.
+                            </p>
+                        </div>
+
+                        <!-- Organizer -->
+                        <div>
+                            <label for="organizer" class="block text-sm font-medium text-gray-700 mb-1">Organizer / Dept.</label>
+                            <input type="text" id="organizer" name="organizer" required value="${formData.organizer}" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150" 
+                                placeholder="e.g., Math Department"
+                            />
+                        </div>
+                        
+                        <!-- Location (Internal field) -->
+                        <div>
+                            <label for="location" class="block text-sm font-medium text-gray-700 mb-1">Specific Room/Location</label>
+                            <input type="text" id="location" name="location" required value="${formData.location}" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150" 
+                                placeholder="e.g., Room 101"
+                            />
+                        </div>
+
+                        <!-- Description -->
+                        <div class="col-span-1 md:col-span-2">
+                            <label for="description" class="block text-sm font-medium text-gray-700 mb-1">Description</label>
+                            <textarea id="description" name="description" rows="3" 
+                                class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150" 
+                                placeholder="Details about the event and its purpose..."
+                            >${formData.description}</textarea>
+                        </div>
+
+                        <!-- Action Buttons -->
+                        <div class="col-span-1 md:col-span-2 flex justify-end space-x-4 mt-2">
+                            ${isEditing ? `
+                                <button type="button" onclick="resetForm()" 
+                                    class="px-6 py-3 text-sm font-medium text-gray-700 bg-gray-200 rounded-lg hover:bg-gray-300 transition duration-150 shadow-md">
+                                    Cancel Edit
+                                </button>
+                            ` : ''}
+                            <button type="submit" 
+                                class="px-8 py-3 text-sm font-medium text-white rounded-lg shadow-xl transition duration-150 ${
+                                    appState.loading ? 'bg-gray-400' : isEditing ? 'bg-green-600 hover:bg-green-700' : 'bg-blue-600 hover:bg-blue-700'
+                                }"
+                                ${appState.loading ? 'disabled' : ''}
+                            >
+                                ${appState.loading ? 'Processing...' : isEditing ? 'Update Event' : 'Submit for Approval'}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            `;
+            
+            // Attach input change listeners dynamically
+            const formElement = document.getElementById('event-form');
+            formElement.onsubmit = handleSubmit;
+            
+            ['title', 'date', 'time', 'location', 'organizer', 'description', 'venueId', 'slot'].forEach(name => {
+                const input = formElement.querySelector(`[name="${name}"]`);
+                if (input) {
+                    input.onchange = (e) => {
+                        appState.formData[name] = e.target.value;
+                        
+                        // Re-render form if venueId or date changes to update slot options
+                        if (name === 'venueId' || name === 'date') {
+                            if (name === 'venueId' && e.target.value !== formData.venueId) {
+                                appState.formData.slot = ''; // Clear slot on venue change
+                            }
+                            renderForm();
+                        }
+                    };
+                }
+            });
+        };
+        
+        const renderEventListHeader = () => {
+            const container = document.getElementById('event-list-header');
+            const isAdmin = appState.role === ROLES.ADMIN;
+            
+            let filterControls = '';
+            if (isAdmin) {
+                filterControls = `
+                    <div id="status-filter-group" class="flex items-center space-x-2">
+                        <label for="status-filter" class="text-sm font-medium text-gray-700">Filter By Status:</label>
+                        <select 
+                            id="status-filter" 
+                            class="p-2 border border-gray-300 rounded-lg bg-white focus:ring-blue-500 focus:border-blue-500 transition duration-150 shadow-sm"
+                        >
+                            <option value="All" ${appState.currentFilter === 'All' ? 'selected' : ''}>All Events (Admin View)</option>
+                            <option value="Approved" ${appState.currentFilter === 'Approved' ? 'selected' : ''}>Approved Events</option>
+                            <option value="Pending" ${appState.currentFilter === 'Pending' ? 'selected' : ''}>Pending Requests</option>
+                            <option value="Rejected" ${appState.currentFilter === 'Rejected' ? 'selected' : ''}>Rejected Events</option>
+                        </select>
+                    </div>
+                `;
+            }
+            
+            container.innerHTML = `
+                <h2 class="text-3xl font-bold text-gray-800">
+                    ${isAdmin ? `Events (${appState.currentFilter})` : 'Approved Events'}
+                </h2>
+                ${filterControls}
+            `;
+            
+            if (isAdmin) {
+                document.getElementById('status-filter').onchange = (e) => {
+                    appState.currentFilter = e.target.value;
+                    updateUI();
+                };
+            }
+        };
+
+        const renderEventList = () => {
+            const container = document.getElementById('event-list');
+            const isAdmin = appState.role === ROLES.ADMIN;
+            const canManageEvents = isAdmin || appState.role === ROLES.TEACHER;
+            
+            // Filter and sort events
+            const filteredEvents = appState.events
+                .filter(event => {
+                    if (isAdmin) {
+                        if (appState.currentFilter === 'All') return true;
+                        return event.status === appState.currentFilter;
+                    }
+                    return event.status === 'Approved';
+                })
+                .sort((a, b) => {
+                    // Sort by date/time
+                    const dateA = new Date(`${a.date}T${a.time}`);
+                    const dateB = new Date(`${b.date}T${b.time}`);
+                    return dateA - dateB;
+                });
+
+            if (appState.loading) {
+                container.innerHTML = `<p class="text-center text-lg text-blue-500 p-8 bg-white rounded-xl shadow-inner">Loading events...</p>`;
+                return;
+            }
+
+            if (filteredEvents.length === 0) {
+                 container.innerHTML = `
+                    <p id="no-events-message" class="text-center text-lg text-gray-500 p-8 bg-white rounded-xl shadow-inner">
+                        ${isAdmin && appState.currentFilter !== 'Approved' ? `No ${appState.currentFilter.toLowerCase()} requests found.` : 'No events visible under the current filter.'}
+                    </p>
+                `;
+                return;
+            }
+
+            container.innerHTML = filteredEvents.map(event => {
+                const dateTime = new Date(`${event.date}T${event.time}`);
+                const formattedDate = dateTime.toLocaleDateString('en-US', {
+                    year: 'numeric', month: 'short', day: 'numeric'
+                });
+                const formattedTime = dateTime.toLocaleTimeString('en-US', {
+                    hour: '2-digit', minute: '2-digit', hour12: true
+                });
+
+                const isDone = isEventDone(event);
+                
+                let cardBorderClass, statusBadge, actionButtons = '';
+                
+                if (isDone) {
+                    // Event is completed, regardless of status
+                    cardBorderClass = 'border-gray-400 opacity-80';
+                    statusBadge = '<span class="text-xs font-semibold text-gray-800 bg-gray-200 px-2 py-1 rounded-full border border-gray-400">COMPLETED</span>';
+                    actionButtons = '<span class="text-sm text-gray-400">View History</span>';
+                    
+                    if (canManageEvents) {
+                         actionButtons = `
+                            <button onclick="handleEdit('${event.id}')" class="px-4 py-2 text-xs font-medium text-gray-600 border border-gray-600 rounded-lg hover:bg-gray-100 transition duration-150 shadow-sm">
+                                View/Edit
+                            </button>
+                        `;
+                    }
+                } else {
+                    // Event is current/future
+                    switch (event.status) {
+                        case 'Pending':
+                            cardBorderClass = 'border-yellow-500';
+                            statusBadge = '<span class="text-xs font-semibold text-yellow-800 bg-yellow-100 px-2 py-1 rounded-full border border-yellow-300">PENDING</span>';
+                            if (isAdmin) {
+                                actionButtons = `
+                                    <button onclick="handleStatusUpdate('${event.id}', 'Approved')" class="px-4 py-2 text-sm font-medium text-white bg-green-600 rounded-lg hover:bg-green-700 transition duration-150 shadow-sm">
+                                        Approve
+                                    </button>
+                                    <button onclick="handleStatusUpdate('${event.id}', 'Rejected')" class="px-4 py-2 text-sm font-medium text-red-600 border border-red-600 rounded-lg hover:bg-red-50 transition duration-150 shadow-sm">
+                                        Reject
+                                    </button>
+                                `;
+                            } else if (event.submittedBy === appState.role) {
+                                 actionButtons = `
+                                    <button onclick="handleEdit('${event.id}')" class="px-4 py-2 text-sm font-medium text-blue-600 border border-blue-600 rounded-lg hover:bg-blue-50 transition duration-150 shadow-sm">
+                                        Edit
+                                    </button>
+                                    <span class="text-sm text-yellow-500 font-medium ml-2">Awaiting Admin Approval</span>
+                                `;
+                            } else {
+                                actionButtons = '<span class="text-sm text-yellow-500 font-medium">Awaiting Admin Approval</span>';
+                            }
+                            break;
+                        case 'Rejected':
+                            cardBorderClass = 'border-red-500';
+                            statusBadge = '<span class="text-xs font-semibold text-red-800 bg-red-100 px-2 py-1 rounded-full border border-red-300">REJECTED</span>';
+                            if (canManageEvents) {
+                                actionButtons = `
+                                     <button onclick="handleEdit('${event.id}')" class="px-4 py-2 text-sm font-medium text-blue-600 border border-blue-600 rounded-lg hover:bg-blue-50 transition duration-150 shadow-sm">
+                                        Edit/Resubmit
+                                    </button>
+                                    <button onclick="handleDelete('${event.id}')" class="px-4 py-2 text-sm font-medium text-red-600 border border-red-600 rounded-lg hover:bg-red-50 transition duration-150 shadow-sm">
+                                        Delete
+                                    </button>
+                                `;
+                            } else {
+                                actionButtons = '<span class="text-sm text-gray-400">View Only</span>';
+                            }
+                            break;
+                        case 'Approved':
+                        default:
+                            cardBorderClass = 'border-blue-500';
+                            statusBadge = '<span class="text-xs font-semibold text-blue-800 bg-blue-100 px-2 py-1 rounded-full border border-blue-300">APPROVED</span>';
+                            if (canManageEvents) {
+                                actionButtons = `
+                                    <button onclick="handleEdit('${event.id}')" class="px-4 py-2 text-sm font-medium text-blue-600 border border-blue-600 rounded-lg hover:bg-blue-50 transition duration-150 shadow-sm">
+                                        Edit
+                                    </button>
+                                    <button onclick="handleDelete('${event.id}')" class="px-4 py-2 text-sm font-medium text-red-600 border border-red-600 rounded-lg hover:bg-red-50 transition duration-150 shadow-sm">
+                                        Delete
+                                    </button>
+                                `;
+                            } else {
+                                actionButtons = '<span class="text-sm text-gray-400">View Only</span>';
+                            }
+                            break;
+                    }
+                }
+                
+                // Feedback Display Block - appears if feedback is present, regardless of status/completion
+                const feedbackBlock = event.feedback ? `
+                    <div class="mt-4 p-3 ${event.status === 'Rejected' ? 'bg-red-50 border-red-300' : 'bg-green-50 border-green-300'} rounded-lg border">
+                        <p class="text-xs font-bold ${event.status === 'Rejected' ? 'text-red-700' : 'text-green-700'}">
+                            Admin Feedback:
+                        </p>
+                        <p class="text-sm text-gray-700 italic mt-1">${event.feedback}</p>
+                    </div>
+                ` : '';
+
+                return `
+                    <div id="event-${event.id}" class="bg-white p-6 rounded-xl shadow-lg border-l-4 ${cardBorderClass} hover:shadow-xl transition duration-300 flex flex-col justify-between items-start container-shadow">
+                        <div class="w-full">
+                            <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-2">
+                                <div class="flex items-center space-x-3 mb-1">
+                                    <h3 class="text-xl font-bold text-gray-900 truncate">${event.title}</h3>
+                                    ${statusBadge}
+                                </div>
+                                <div class="flex space-x-2 flex-shrink-0 mt-2 md:mt-0">
+                                    ${actionButtons}
+                                </div>
+                            </div>
+                            
+                            <p class="text-sm text-blue-600 font-semibold mt-1 flex items-center space-x-2">
+                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path></svg>
+                                <span>${formattedDate} at ${formattedTime}</span>
+                            </p>
+                            <p class="text-sm text-gray-500 mt-2">
+                                <span class="font-medium text-gray-700">Organizer:</span> ${event.organizer} &bull; 
+                                <span class="font-medium text-gray-700">Location:</span> ${event.location}
+                            </p>
+                            <!-- Slot Booking Info -->
+                            <div class="mt-2 p-2 bg-gray-50 rounded-lg border border-gray-200 inline-block">
+                                <span class="text-sm font-bold text-indigo-700">
+                                    ${event.venue || 'Venue N/A'}
+                                </span>
+                                <span class="text-sm text-gray-600 ml-2">
+                                     (Slot: ${event.slot || 'TBD'})
+                                </span>
+                            </div>
+                            <p class="text-gray-600 mt-2 text-sm italic line-clamp-2">${event.description}</p>
+                            ${feedbackBlock}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        };
+
+        // --- INITIALIZATION ---
+        window.onload = () => {
+            loadState();
+            updateUI();
+        };
+
+    </script>
+</body>
+</html>
